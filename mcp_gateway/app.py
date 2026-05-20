@@ -17,10 +17,13 @@ from .auth import Authenticator
 from .config import GatewaySettings
 from .errors import BadRequestError, GatewayError
 from .executor import ToolExecutor
+from .mcp_client import McpClient
 from .rate_limit import RateLimiter
-from .registry import SecretStore, ToolRegistry
+from .registry import SecretStore, ToolRegistry, UpstreamRegistry
 from .router import CapabilityRouter
 from .routes import build_router
+from .store import SqliteStore
+from .upstreams import UpstreamSyncService
 
 logger = logging.getLogger("mcp_gateway")
 
@@ -30,11 +33,15 @@ class GatewayComponents:
     """The live object graph shared across all requests."""
 
     settings: GatewaySettings
+    store: SqliteStore
     registry: ToolRegistry
+    upstreams: UpstreamRegistry
     secrets: SecretStore
     router: CapabilityRouter
     rate_limiter: RateLimiter
+    mcp_client: McpClient
     executor: ToolExecutor
+    sync_service: UpstreamSyncService
     authenticator: Authenticator
 
 
@@ -50,18 +57,26 @@ def create_app(
     """
     settings = settings or GatewaySettings()
 
-    registry = ToolRegistry()
-    secrets = SecretStore()
+    store = SqliteStore(settings.db_path)
+    registry = ToolRegistry(store=store)
+    upstreams = UpstreamRegistry(store=store)
+    secrets = SecretStore(store=store)
+
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient()
+    mcp_client = McpClient(client, secrets)
 
     components = GatewayComponents(
         settings=settings,
+        store=store,
         registry=registry,
+        upstreams=upstreams,
         secrets=secrets,
         router=CapabilityRouter(registry),
         rate_limiter=RateLimiter(),
-        executor=ToolExecutor(client, secrets),
+        mcp_client=mcp_client,
+        executor=ToolExecutor(client, secrets, mcp_client, upstreams),
+        sync_service=UpstreamSyncService(mcp_client, registry, upstreams),
         authenticator=Authenticator(settings),
     )
 
@@ -73,7 +88,14 @@ def create_app(
                 "Set MCP_GATEWAY_ADMIN_KEYS / MCP_GATEWAY_CALLER_KEYS before "
                 "exposing this gateway."
             )
+        logger.info(
+            "MCP Gateway ready: %d tool(s), %d upstream(s) loaded from %s",
+            registry.count(),
+            upstreams.count(),
+            settings.db_path,
+        )
         yield
+        store.close()
         if owns_client:
             await client.aclose()
 

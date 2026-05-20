@@ -20,6 +20,8 @@ class ErrorCode(str, Enum):
     VALIDATION_ERROR = "validation_error"
     TOOL_NOT_FOUND = "tool_not_found"
     TOOL_ALREADY_EXISTS = "tool_already_exists"
+    UPSTREAM_NOT_FOUND = "upstream_not_found"
+    UPSTREAM_ALREADY_EXISTS = "upstream_already_exists"
     NO_CAPABILITY_MATCH = "no_capability_match"
     RATE_LIMITED = "rate_limited"
     EXECUTION_TIMEOUT = "execution_timeout"
@@ -81,6 +83,16 @@ class ToolNotFoundError(GatewayError):
 
 class ToolAlreadyExistsError(GatewayError):
     code = ErrorCode.TOOL_ALREADY_EXISTS
+    http_status = 409
+
+
+class UpstreamNotFoundError(GatewayError):
+    code = ErrorCode.UPSTREAM_NOT_FOUND
+    http_status = 404
+
+
+class UpstreamAlreadyExistsError(GatewayError):
+    code = ErrorCode.UPSTREAM_ALREADY_EXISTS
     http_status = 409
 
 

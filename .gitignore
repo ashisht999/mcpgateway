@@ -21,6 +21,12 @@ htmlcov/
 # Local config / secrets
 .env
 
+# SQLite database files
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
 # Editor / OS
 .idea/
 .vscode/

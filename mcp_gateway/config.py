@@ -19,6 +19,10 @@ class GatewaySettings(BaseSettings):
     port: int = 8080
     log_level: str = "info"
 
+    # SQLite file backing the registry, upstreams, and secrets. Use ":memory:"
+    # for an ephemeral, non-persistent store.
+    db_path: str = "mcp_gateway.db"
+
     # Comma-separated API keys. Admin keys may register/unregister tools.
     admin_keys: str = _DEV_ADMIN_KEY
     caller_keys: str = _DEV_CALLER_KEY

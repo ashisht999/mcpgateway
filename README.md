@@ -7,9 +7,13 @@ The gateway sits between agents and the tools they use. It manages tool
 delegation, request validation, rate limiting, and structured error
 propagation along the way.
 
-Its defining feature is a **dynamic routing layer**: instead of hardcoding tool
-names, an agent *describes what it needs* and the gateway matches that
-description against the capabilities of every registered tool.
+Its defining features:
+
+- **Dynamic routing** — instead of hardcoding tool names, an agent *describes
+  what it needs* and the gateway matches that against every registered tool.
+- **MCP server auto-discovery** — register an MCP server once and the gateway
+  imports *all* of its tools automatically; no per-tool wiring.
+- **Persistence** — registered tools and upstreams survive a restart (SQLite).
 
 ---
 
@@ -33,13 +37,20 @@ its own way. The gateway centralizes that:
 
 ```
                  ┌──────────────────────────────────────────────┐
-   LLM agent ───▶│                 MCP Gateway                   │
+   LLM agent ───▶│                 MCP Gateway                   │──▶ HTTP tool
   (REST / MCP)   │                                               │
-                 │   Auth ─▶ Rate limit ─▶ Validation ─▶ Executor │──▶ Tool A (HTTP)
-                 │                  │                            │──▶ Tool B (HTTP)
-                 │      Registry ◀───┴───▶ Capability Router      │──▶ Tool C (HTTP)
+                 │   Auth ─▶ Rate limit ─▶ Validation ─▶ Executor │──▶ MCP server A ┐
+                 │                  │                            │──▶ MCP server B ┤ tools
+                 │      Registry ◀───┴───▶ Capability Router      │──▶ MCP server C ┘ imported
+                 │          ▲                                    │
+                 │      SQLite store (tools · upstreams · secrets)│
                  └──────────────────────────────────────────────┘
 ```
+
+A registered tool is either a **direct HTTP endpoint** or **auto-imported from
+an MCP server**. Register one MCP server and every tool it advertises appears
+in the registry, namespaced as `<upstream-id>.<tool-name>` — so onboarding 100
+MCP servers is 100 registrations, not thousands.
 
 Request lifecycle for an invocation:
 
@@ -56,15 +67,18 @@ Request lifecycle for an invocation:
 | Module | Responsibility |
 |--------|----------------|
 | [`config.py`](mcp_gateway/config.py)       | Environment-driven settings |
-| [`models.py`](mcp_gateway/models.py)       | Tool & binding schemas |
+| [`models.py`](mcp_gateway/models.py)       | Tool, binding & upstream schemas |
 | [`errors.py`](mcp_gateway/errors.py)       | Structured error types & codes |
-| [`registry.py`](mcp_gateway/registry.py)   | In-memory tool & credential stores |
+| [`store.py`](mcp_gateway/store.py)         | SQLite persistence layer |
+| [`registry.py`](mcp_gateway/registry.py)   | Tool, upstream & credential stores (with write-through) |
 | [`router.py`](mcp_gateway/router.py)       | Dynamic capability-based resolution |
 | [`auth.py`](mcp_gateway/auth.py)           | Bearer-token authentication |
 | [`validation.py`](mcp_gateway/validation.py) | JSON Schema argument validation |
 | [`rate_limit.py`](mcp_gateway/rate_limit.py) | Token-bucket rate limiting |
-| [`executor.py`](mcp_gateway/executor.py)   | Secure HTTP tool execution + auth delegation |
-| [`mcp.py`](mcp_gateway/mcp.py)             | JSON-RPC 2.0 MCP compatibility layer |
+| [`mcp_client.py`](mcp_gateway/mcp_client.py) | Outbound MCP client (talks to upstreams) |
+| [`upstreams.py`](mcp_gateway/upstreams.py) | MCP upstream sync / tool auto-discovery |
+| [`executor.py`](mcp_gateway/executor.py)   | Secure tool execution (HTTP + MCP) + auth delegation |
+| [`mcp.py`](mcp_gateway/mcp.py)             | Inbound JSON-RPC 2.0 MCP server endpoint |
 | [`routes.py`](mcp_gateway/routes.py)       | HTTP API surface |
 | [`app.py`](mcp_gateway/app.py)             | Application wiring |
 
@@ -82,11 +96,18 @@ pip install -e ".[dev]"
 # 2. Run the gateway (defaults to http://127.0.0.1:8080)
 python -m mcp_gateway          # or: mcp-gateway
 
-# 3. In another terminal, run the demo tool server
+# 3. In another terminal, run the demo HTTP tool server
 uvicorn examples.demo_tool_server:app --port 9001
 
-# 4. Register the demo tools and exercise them
+# 4. Register the demo HTTP tools and exercise them
 python examples/register_tools.py
+```
+
+To try **MCP server auto-discovery**, also run the demo MCP server and register
+it as an upstream (see [Connecting MCP servers](#connecting-mcp-servers)):
+
+```bash
+uvicorn examples.demo_mcp_server:app --port 9002
 ```
 
 Interactive API docs are served at <http://127.0.0.1:8080/docs>.
@@ -104,12 +125,18 @@ Registering and deleting tools requires an **admin** key.
 
 | Method & path             | Role   | Purpose |
 |---------------------------|--------|---------|
-| `GET  /health`            | public | Liveness + registered tool count |
-| `POST /tools`             | admin  | Register a new tool (409 if it exists) |
-| `PUT  /tools/{name}`      | admin  | Create or replace a tool |
-| `GET  /tools`             | caller | List registered tools |
+| `GET  /health`            | public | Liveness + registered tool/upstream counts |
+| `POST /tools`             | admin  | Register an HTTP tool (409 if it exists) |
+| `PUT  /tools/{name}`      | admin  | Create or replace an HTTP tool |
+| `GET  /tools`             | caller | List registered tools (HTTP + MCP-imported) |
 | `GET  /tools/{name}`      | caller | Fetch one tool spec |
 | `DELETE /tools/{name}`    | admin  | Unregister a tool |
+| `POST /upstreams`         | admin  | Register an MCP server + auto-import its tools |
+| `PUT  /upstreams/{id}`    | admin  | Create or replace an MCP upstream |
+| `GET  /upstreams`         | caller | List registered MCP upstreams |
+| `GET  /upstreams/{id}`    | caller | Fetch one upstream |
+| `POST /upstreams/{id}/refresh` | admin | Re-sync an upstream's tools |
+| `DELETE /upstreams/{id}`  | admin  | Remove an upstream + its imported tools |
 | `POST /tools/resolve`     | caller | Dynamic capability resolution |
 | `POST /tools/{name}/invoke` | caller | Invoke a tool by name |
 | `POST /invoke`            | caller | Resolve by capability, then invoke |
@@ -191,6 +218,68 @@ curl -X POST http://127.0.0.1:8080/mcp \
 
 ---
 
+## Connecting MCP servers
+
+This is how you onboard a fleet of MCP servers. You register the **server**,
+not its tools — the gateway connects, runs the MCP handshake, calls
+`tools/list`, and imports every tool it finds.
+
+```bash
+curl -X POST http://127.0.0.1:8080/upstreams \
+  -H "Authorization: Bearer dev-admin-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "id": "demo",
+    "url": "http://127.0.0.1:9002/mcp",
+    "capability_tags": ["text"]
+  }'
+```
+
+The response reports how many tools were imported:
+
+```jsonc
+{ "id": "demo", "tool_count": 2, "last_synced_at": "...", "last_sync_error": null }
+```
+
+Imported tools appear in the registry namespaced as `demo.uppercase`,
+`demo.word_count`, … and are immediately discoverable and invocable like any
+other tool. Invoking one routes a JSON-RPC `tools/call` back to that upstream.
+
+| Field | Required | Purpose |
+|---|---|---|
+| `id` | yes | Short id; also the tool namespace prefix |
+| `url` | yes | The MCP server's HTTP (JSON-RPC) endpoint |
+| `auth_mode` | no | `none` or `delegated` |
+| `credential` | if `delegated` | Token the gateway sends to the MCP server |
+| `capability_tags` | no | Tags added to every tool imported from this server |
+| `timeout_seconds` | no | Per-request timeout for this upstream |
+
+Other operations:
+
+- **Registering many** — loop `POST /upstreams` over your server list. If one
+  server is unreachable it is still registered, with the failure recorded in
+  `last_sync_error`; the rest are unaffected.
+- **Re-syncing** — `POST /upstreams/{id}/refresh` re-runs discovery and
+  reconciles added/removed tools.
+- **Removing** — `DELETE /upstreams/{id}` also unregisters its imported tools.
+
+Because the gateway also *exposes* an MCP endpoint (`POST /mcp`), it acts as a
+single aggregated MCP server in front of your whole fleet.
+
+---
+
+## Persistence
+
+Tools, upstreams, and credentials are held in memory for fast reads and
+**written through to a SQLite database**, so they survive a restart. The file
+is set by `MCP_GATEWAY_DB_PATH` (default `mcp_gateway.db`).
+
+> The database stores delegated credentials in plain text — protect it with
+> filesystem permissions. Set `MCP_GATEWAY_DB_PATH=:memory:` for an ephemeral,
+> non-persistent store.
+
+---
+
 ## Auth delegation
 
 A tool's `auth_mode` controls how the gateway authenticates *to that tool*:
@@ -225,7 +314,8 @@ Every failure returns the same envelope with a stable, machine-readable `code`:
 ```
 
 Codes: `unauthorized`, `forbidden`, `bad_request`, `validation_error`,
-`tool_not_found`, `tool_already_exists`, `no_capability_match`, `rate_limited`,
+`tool_not_found`, `tool_already_exists`, `upstream_not_found`,
+`upstream_already_exists`, `no_capability_match`, `rate_limited`,
 `execution_timeout`, `upstream_error`, `execution_error`, `internal_error`.
 
 ---
@@ -239,6 +329,7 @@ file — see [`.env.example`](.env.example)).
 |----------|---------|-------------|
 | `MCP_GATEWAY_HOST` | `127.0.0.1` | Bind address |
 | `MCP_GATEWAY_PORT` | `8080` | Bind port |
+| `MCP_GATEWAY_DB_PATH` | `mcp_gateway.db` | SQLite file (`:memory:` to disable persistence) |
 | `MCP_GATEWAY_ADMIN_KEYS` | `dev-admin-key` | Comma-separated admin API keys |
 | `MCP_GATEWAY_CALLER_KEYS` | `dev-caller-key` | Comma-separated caller API keys |
 | `MCP_GATEWAY_GLOBAL_REQUESTS_PER_MINUTE` | `240` | Per-caller request budget |
@@ -263,7 +354,7 @@ tools are simulated with an `httpx.MockTransport`, so no network is touched.
 ```
 mcp-gateway/
 ├── mcp_gateway/        # the gateway package
-├── examples/           # demo tool server + registration script
+├── examples/           # demo HTTP tool server, demo MCP server, scripts
 ├── tests/              # pytest suite
 ├── pyproject.toml
 └── README.md
@@ -273,12 +364,10 @@ mcp-gateway/
 
 ## Roadmap
 
-The registry and secret store are in-memory and share one interface, so these
-are natural next steps without touching the rest of the code:
-
-- Pluggable persistence (Redis / Postgres) for the registry and secrets.
+- Background/periodic re-sync of MCP upstreams instead of manual refresh.
+- stdio-transport MCP upstreams (local subprocess MCP servers).
+- Pluggable persistence backends (Redis / Postgres) behind the store interface.
 - Per-tool circuit breakers and retries in the executor.
-- Streaming / SSE tool responses.
 - Embedding-based capability resolution alongside the token-overlap scorer.
 - Audit logging of every invocation.
 
