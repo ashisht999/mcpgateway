@@ -164,6 +164,14 @@ def _store_upstream_credential(
         components.secrets.delete(key)
 
 
+async def _resolve(components: Any, query: CapabilityQuery) -> list[ResolutionMatch]:
+    """Resolve a capability query, embedding it first when semantic is enabled."""
+    query_embedding = None
+    if components.semantic is not None and query.description:
+        query_embedding = await components.semantic.embed_query(query.description)
+    return components.router.resolve(query, query_embedding=query_embedding)
+
+
 def _enforce_rate_limit(components: Any, principal: Principal, spec: ToolSpec) -> None:
     per_minute = (
         spec.rate_limit_per_minute
@@ -201,6 +209,8 @@ def build_router() -> APIRouter:
         spec = _build_spec(registration, components)
         components.registry.register(spec, replace=False)
         _store_tool_credential(registration, components)
+        if components.semantic is not None:
+            components.semantic.schedule_index([spec])
         return spec
 
     @router.put("/tools/{name}", response_model=ToolSpec, tags=["registry"])
@@ -216,6 +226,8 @@ def build_router() -> APIRouter:
         spec = _build_spec(registration, components)
         components.registry.register(spec, replace=True)
         _store_tool_credential(registration, components)
+        if components.semantic is not None:
+            components.semantic.schedule_index([spec])
         return spec
 
     @router.get("/tools", response_model=ToolListResponse, tags=["registry"])
@@ -238,6 +250,8 @@ def build_router() -> APIRouter:
         components = _components(request)
         components.registry.unregister(name)
         components.secrets.delete(name)
+        if components.semantic is not None:
+            components.semantic.remove(name)
         return Response(status_code=204)
 
     # --- MCP upstreams -----------------------------------------------------
@@ -319,7 +333,8 @@ def build_router() -> APIRouter:
         components.rate_limiter.check(
             f"{principal.key_id}:_resolve", components.settings.global_requests_per_minute
         )
-        return ResolveResponse(matches=components.router.resolve(query))
+        matches = await _resolve(components, query)
+        return ResolveResponse(matches=matches)
 
     # --- invocation --------------------------------------------------------
 
@@ -354,7 +369,7 @@ def build_router() -> APIRouter:
         principal: Principal = Depends(require_principal),
     ) -> InvocationResult:
         components = _components(request)
-        matches = components.router.resolve(body.query)
+        matches = await _resolve(components, body.query)
         if not matches:
             raise NoCapabilityMatchError(
                 "no registered tool matches the requested capabilities",

@@ -35,6 +35,13 @@ class GatewaySettings(BaseSettings):
     default_tool_timeout_seconds: float = 30.0
     max_tool_timeout_seconds: float = 60.0
 
+    # Semantic tool resolution. When an OpenAI API key is set the router ranks
+    # tools by embedding similarity; otherwise it falls back to token overlap.
+    openai_api_key: str = ""
+    embedding_model: str = "text-embedding-3-small"
+    embedding_base_url: str = "https://api.openai.com/v1"
+    embedding_timeout_seconds: float = 15.0
+
     def admin_key_set(self) -> set[str]:
         return {k.strip() for k in self.admin_keys.split(",") if k.strip()}
 
@@ -43,3 +50,6 @@ class GatewaySettings(BaseSettings):
 
     def uses_default_dev_keys(self) -> bool:
         return _DEV_ADMIN_KEY in self.admin_key_set() or _DEV_CALLER_KEY in self.caller_key_set()
+
+    def semantic_enabled(self) -> bool:
+        return bool(self.openai_api_key.strip())

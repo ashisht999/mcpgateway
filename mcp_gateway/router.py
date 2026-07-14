@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from .models import ToolSpec
 from .registry import ToolRegistry
+from .semantic import SemanticIndex
 
 # Common words carry no routing signal; dropping them sharpens token overlap.
 _STOPWORDS = frozenset(
@@ -62,10 +63,19 @@ class ResolutionMatch(BaseModel):
 class CapabilityRouter:
     """Resolves capability queries against the live registry."""
 
-    def __init__(self, registry: ToolRegistry) -> None:
+    def __init__(self, registry: ToolRegistry, semantic: SemanticIndex | None = None) -> None:
         self._registry = registry
+        self._semantic = semantic
 
-    def resolve(self, query: CapabilityQuery) -> list[ResolutionMatch]:
+    def resolve(
+        self, query: CapabilityQuery, query_embedding: list[float] | None = None
+    ) -> list[ResolutionMatch]:
+        """Rank tools against a query.
+
+        When ``query_embedding`` (a unit vector for ``query.description``) is
+        supplied and a tool has been embedded, the description signal is scored
+        by cosine similarity; otherwise it falls back to token overlap.
+        """
         required = {c.strip().lower() for c in query.required_capabilities if c.strip()}
         preferred = {c.strip().lower() for c in query.preferred_capabilities if c.strip()}
         query_tokens = _tokenize(query.description)
@@ -91,15 +101,13 @@ class CapabilityRouter:
                     score += _W_PREFERRED * (len(hits) / len(preferred))
                     reasons.append(f"matches preferred {sorted(hits)}")
 
-            if query_tokens:
-                tool_tokens = _tokenize(
-                    f"{tool.name} {tool.description} {' '.join(tool.capabilities)}"
+            if query.description:
+                contribution, reason = self._description_score(
+                    tool, query_tokens, query_embedding
                 )
-                overlap = query_tokens & tool_tokens
-                if overlap:
-                    jaccard = len(overlap) / len(query_tokens | tool_tokens)
-                    score += _W_DESCRIPTION * jaccard
-                    reasons.append(f"description overlap {sorted(overlap)}")
+                if contribution > 0.0:
+                    score += contribution
+                    reasons.append(reason)
 
             # Drop tools with no signal at all (only happens with no required tags).
             if score <= 0.0:
@@ -115,3 +123,27 @@ class CapabilityRouter:
 
         matches.sort(key=lambda m: m.score, reverse=True)
         return matches[: query.limit]
+
+    def _description_score(
+        self,
+        tool: ToolSpec,
+        query_tokens: set[str],
+        query_embedding: list[float] | None,
+    ) -> tuple[float, str]:
+        """Score the free-text signal, preferring semantic similarity."""
+        if self._semantic is not None and query_embedding is not None:
+            similarity = self._semantic.similarity(query_embedding, tool.name)
+            if similarity is not None:
+                return _W_DESCRIPTION * similarity, f"semantic match ({similarity:.2f})"
+
+        # Fallback: token (Jaccard) overlap.
+        if query_tokens:
+            tool_tokens = _tokenize(
+                f"{tool.name} {tool.description} {' '.join(tool.capabilities)}"
+            )
+            overlap = query_tokens & tool_tokens
+            if overlap:
+                jaccard = len(overlap) / len(query_tokens | tool_tokens)
+                return _W_DESCRIPTION * jaccard, f"description overlap {sorted(overlap)}"
+
+        return 0.0, ""

@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .errors import GatewayError
 from .mcp_client import McpClient
 from .models import AuthMode, McpBinding, McpUpstream, ToolSource, ToolSpec, utcnow
 from .registry import ToolRegistry, UpstreamRegistry
+
+if TYPE_CHECKING:
+    from .semantic import SemanticService
 
 logger = logging.getLogger("mcp_gateway")
 
@@ -50,10 +53,12 @@ class UpstreamSyncService:
         mcp_client: McpClient,
         registry: ToolRegistry,
         upstreams: UpstreamRegistry,
+        semantic: "SemanticService | None" = None,
     ) -> None:
         self._mcp_client = mcp_client
         self._registry = registry
         self._upstreams = upstreams
+        self._semantic = semantic
 
     async def sync(self, upstream: McpUpstream) -> McpUpstream:
         """Discover ``upstream``'s tools and reconcile them into the registry.
@@ -71,12 +76,14 @@ class UpstreamSyncService:
             return self._upstreams.register(upstream, replace=True)
 
         imported: set[str] = set()
+        imported_specs: list[ToolSpec] = []
         for remote in remote_tools:
             if not isinstance(remote, dict) or not remote.get("name"):
                 continue
             spec = _import_tool(upstream, remote)
             self._registry.register(spec, replace=True)
             imported.add(spec.name)
+            imported_specs.append(spec)
 
         # Drop tools this upstream used to expose but no longer does.
         for existing in self._registry.list():
@@ -87,6 +94,13 @@ class UpstreamSyncService:
                 and existing.name not in imported
             ):
                 self._registry.unregister(existing.name)
+                if self._semantic is not None:
+                    self._semantic.remove(existing.name)
+
+        # Embed the freshly imported tools in the background (no-op unless the
+        # content changed, so re-syncs are cheap).
+        if self._semantic is not None:
+            self._semantic.schedule_index(imported_specs)
 
         upstream.tool_count = len(imported)
         upstream.last_synced_at = utcnow()
@@ -103,5 +117,7 @@ class UpstreamSyncService:
                 and existing.mcp.upstream_id == upstream_id
             ):
                 self._registry.unregister(existing.name)
+                if self._semantic is not None:
+                    self._semantic.remove(existing.name)
                 removed += 1
         return removed

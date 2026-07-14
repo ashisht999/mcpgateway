@@ -72,6 +72,7 @@ Request lifecycle for an invocation:
 | [`store.py`](mcp_gateway/store.py)         | SQLite persistence layer |
 | [`registry.py`](mcp_gateway/registry.py)   | Tool, upstream & credential stores (with write-through) |
 | [`router.py`](mcp_gateway/router.py)       | Dynamic capability-based resolution |
+| [`semantic.py`](mcp_gateway/semantic.py)   | Embeddings + vector index for semantic resolution |
 | [`auth.py`](mcp_gateway/auth.py)           | Bearer-token authentication |
 | [`validation.py`](mcp_gateway/validation.py) | JSON Schema argument validation |
 | [`rate_limit.py`](mcp_gateway/rate_limit.py) | Token-bucket rate limiting |
@@ -186,8 +187,56 @@ curl -X POST http://127.0.0.1:8080/tools/resolve \
 ```
 
 A query has three signals: `required_capabilities` (a hard filter),
-`preferred_capabilities` (soft tag overlap), and a free-text `description`
-(token overlap). Scores combine all three into a `0..1` value.
+`preferred_capabilities` (soft tag overlap), and a free-text `description`.
+Scores combine all three into a `0..1` value.
+
+The `description` signal is scored one of two ways:
+
+- **Token overlap (default)** — Jaccard overlap against the tool's text. Cheap,
+  offline, and exact-word only.
+- **Semantic (opt-in)** — set `MCP_GATEWAY_OPENAI_API_KEY` and the gateway
+  embeds each tool once (stored in SQLite) and the query per request, ranking by
+  cosine similarity. This matches on *meaning* (e.g. "temperature" ↔ "weather")
+  rather than shared words. Tools are embedded in the background on registration
+  and re-embedded only when their content changes; if a query embedding fails,
+  the router falls back to token overlap. No extra dependency — it calls the
+  OpenAI REST API over the existing HTTP client.
+
+#### Enabling semantic resolution
+
+There is nothing to call differently — you set one environment variable and the
+same `/tools/resolve`, `/invoke`, and `/mcp` endpoints start ranking by meaning.
+
+```bash
+# 1. Provide a key (before starting the gateway)
+export MCP_GATEWAY_OPENAI_API_KEY=sk-...
+# optional overrides:
+export MCP_GATEWAY_EMBEDDING_MODEL=text-embedding-3-small
+
+# 2. Start the gateway — the startup log confirms the active mode:
+#    "MCP Gateway ready: ... resolution: semantic (text-embedding-3-small)"
+python -m mcp_gateway
+
+# 3. Register tools / upstreams as usual — each is embedded in the background.
+
+# 4. Resolve by meaning, even when the words differ from the tool's text:
+curl -X POST http://127.0.0.1:8080/tools/resolve \
+  -H "Authorization: Bearer dev-caller-key" \
+  -H "Content-Type: application/json" \
+  -d '{"description": "how hot is it outside"}'
+#    -> matches the "weather" tool; reason: "semantic match (0.71)"
+```
+
+Notes for developers:
+
+- **No key set** → the log reads `resolution: token-overlap` and behaviour is
+  unchanged. The feature is entirely opt-in.
+- The `reason` field tells you which path scored a match: `semantic match (0.71)`
+  vs `description overlap [...]` — handy when debugging rankings.
+- Embeddings persist in the SQLite DB (`embeddings` table). On restart, tools
+  are re-embedded only if their content changed or the model changed.
+- Switching `MCP_GATEWAY_EMBEDDING_MODEL` invalidates old vectors automatically
+  (they are re-embedded on next use); mixing models is never compared.
 
 ### Invoke by capability
 
@@ -336,6 +385,9 @@ file — see [`.env.example`](.env.example)).
 | `MCP_GATEWAY_DEFAULT_TOOL_RATE_LIMIT_PER_MINUTE` | `60` | Default per-tool limit |
 | `MCP_GATEWAY_DEFAULT_TOOL_TIMEOUT_SECONDS` | `30` | Default tool timeout |
 | `MCP_GATEWAY_MAX_TOOL_TIMEOUT_SECONDS` | `60` | Hard cap on a tool's timeout |
+| `MCP_GATEWAY_OPENAI_API_KEY` | *(unset)* | Enables semantic resolution when set |
+| `MCP_GATEWAY_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model |
+| `MCP_GATEWAY_EMBEDDING_BASE_URL` | `https://api.openai.com/v1` | Embeddings API base URL |
 
 ---
 
@@ -368,7 +420,7 @@ mcp-gateway/
 - stdio-transport MCP upstreams (local subprocess MCP servers).
 - Pluggable persistence backends (Redis / Postgres) behind the store interface.
 - Per-tool circuit breakers and retries in the executor.
-- Embedding-based capability resolution alongside the token-overlap scorer.
+- Local (offline) embedding backend alongside the OpenAI one.
 - Audit logging of every invocation.
 
 ---

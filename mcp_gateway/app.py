@@ -22,6 +22,7 @@ from .rate_limit import RateLimiter
 from .registry import SecretStore, ToolRegistry, UpstreamRegistry
 from .router import CapabilityRouter
 from .routes import build_router
+from .semantic import OpenAIEmbedder, SemanticIndex, SemanticService
 from .store import SqliteStore
 from .upstreams import UpstreamSyncService
 
@@ -43,6 +44,7 @@ class GatewayComponents:
     executor: ToolExecutor
     sync_service: UpstreamSyncService
     authenticator: Authenticator
+    semantic: SemanticService | None
 
 
 def create_app(
@@ -66,18 +68,31 @@ def create_app(
     client = http_client or httpx.AsyncClient()
     mcp_client = McpClient(client, secrets)
 
+    semantic: SemanticService | None = None
+    if settings.semantic_enabled():
+        embedder = OpenAIEmbedder(
+            client,
+            api_key=settings.openai_api_key,
+            model=settings.embedding_model,
+            base_url=settings.embedding_base_url,
+            timeout_seconds=settings.embedding_timeout_seconds,
+        )
+        index = SemanticIndex(settings.embedding_model, store=store)
+        semantic = SemanticService(embedder, index)
+
     components = GatewayComponents(
         settings=settings,
         store=store,
         registry=registry,
         upstreams=upstreams,
         secrets=secrets,
-        router=CapabilityRouter(registry),
+        router=CapabilityRouter(registry, semantic.index if semantic else None),
         rate_limiter=RateLimiter(),
         mcp_client=mcp_client,
         executor=ToolExecutor(client, secrets, mcp_client, upstreams),
-        sync_service=UpstreamSyncService(mcp_client, registry, upstreams),
+        sync_service=UpstreamSyncService(mcp_client, registry, upstreams, semantic),
         authenticator=Authenticator(settings),
+        semantic=semantic,
     )
 
     @contextlib.asynccontextmanager
@@ -89,11 +104,17 @@ def create_app(
                 "exposing this gateway."
             )
         logger.info(
-            "MCP Gateway ready: %d tool(s), %d upstream(s) loaded from %s",
+            "MCP Gateway ready: %d tool(s), %d upstream(s) loaded from %s; "
+            "resolution: %s",
             registry.count(),
             upstreams.count(),
             settings.db_path,
+            f"semantic ({settings.embedding_model})" if semantic else "token-overlap",
         )
+        if semantic is not None:
+            # Backfill embeddings for tools restored from the DB (new tools, or
+            # ones whose content changed while the key was unset).
+            semantic.schedule_index(registry.list())
         yield
         store.close()
         if owns_client:
